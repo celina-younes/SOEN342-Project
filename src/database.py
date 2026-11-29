@@ -143,6 +143,72 @@ class Database:
                     FOREIGN KEY (resource_id)
                         REFERENCES resources(resource_id)
                 );
+
+                CREATE TABLE IF NOT EXISTS waitlist_entries (
+                    entry_id TEXT PRIMARY KEY,
+                    patient_id TEXT NOT NULL,
+                    requested_professional_id TEXT,
+                    requested_specialty TEXT,
+                    preferred_start_date TEXT NOT NULL,
+                    preferred_end_date TEXT NOT NULL,
+                    priority TEXT NOT NULL
+                        CHECK (priority IN ('High', 'Medium', 'Low')),
+                    entry_status TEXT NOT NULL DEFAULT 'WAITING'
+                        CHECK (
+                            entry_status IN (
+                                'WAITING',
+                                'OFFERED',
+                                'ACCEPTED',
+                                'DECLINED'
+                            )
+                        ),
+                    offer_status TEXT NOT NULL DEFAULT 'NOT_OFFERED'
+                        CHECK (
+                            offer_status IN (
+                                'NOT_OFFERED',
+                                'OFFERED',
+                                'ACCEPTED',
+                                'DECLINED'
+                            )
+                        ),
+                    created_at TEXT NOT NULL,
+                    offered_slot_id TEXT,
+                    offered_at TEXT,
+                    appointment_id TEXT,
+
+                    FOREIGN KEY (patient_id)
+                        REFERENCES patients(patient_id),
+
+                    FOREIGN KEY (requested_professional_id)
+                        REFERENCES professionals(professional_id),
+
+                    FOREIGN KEY (offered_slot_id)
+                        REFERENCES availability_slots(slot_id),
+
+                    FOREIGN KEY (appointment_id)
+                        REFERENCES appointments(appointment_id),
+
+                    CHECK (preferred_start_date <= preferred_end_date),
+
+                    CHECK (
+                        (
+                            requested_professional_id IS NOT NULL
+                            AND length(trim(requested_professional_id)) > 0
+                        )
+                        OR
+                        (
+                            requested_specialty IS NOT NULL
+                            AND length(trim(requested_specialty)) > 0
+                        )
+                    )
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_waitlist_active_priority
+                    ON waitlist_entries (
+                        entry_status,
+                        priority,
+                        created_at
+                    );
             """)
 
             columns = {

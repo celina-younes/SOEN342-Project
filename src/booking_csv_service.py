@@ -160,6 +160,7 @@ class BookingAndCsvService:
         requires_referral: bool = False,
         resources: list[Resource] | None = None,
         referral_type: str | None = None,
+        waitlist_entry_id: str | None = None,
     ) -> Appointment:
         target_slot = next((s for s in self.slots if s.slot_id == slot_id), None)
 
@@ -188,7 +189,13 @@ class BookingAndCsvService:
             referral_type=referral_type,
         
         )
-        self.appointment_repository.save(appointment)
+        if waitlist_entry_id is None:
+            self.appointment_repository.save(appointment)
+        else:
+            self.appointment_repository.save(
+                appointment,
+                waitlist_entry_id=waitlist_entry_id,
+            )
         self.appointments.append(appointment)
         return appointment
     def close_appointment(

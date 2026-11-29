@@ -1,4 +1,4 @@
-from datetime import date, time
+from datetime import date, datetime, time, timezone
 
 from database import Database
 from models import (
@@ -8,6 +8,7 @@ from models import (
     Appointment,
     Referral,
     Resource,
+    WaitlistEntry,
 )
 
 
@@ -250,7 +251,11 @@ class AppointmentRepository:
 
         return patient
 
-    def save(self, appointment: Appointment):
+    def save(
+        self,
+        appointment: Appointment,
+        waitlist_entry_id: str | None = None,
+    ):
         with self.connection:
 
             self.connection.execute("BEGIN IMMEDIATE")
@@ -326,6 +331,29 @@ class AppointmentRepository:
                     appointment.appointment_id,
                     resource.resource_id,
                 ))
+
+            if waitlist_entry_id is not None:
+                result = self.connection.execute("""
+                    UPDATE waitlist_entries
+                    SET entry_status = 'ACCEPTED',
+                        offer_status = 'ACCEPTED',
+                        appointment_id = ?
+                    WHERE entry_id = ?
+                      AND patient_id = ?
+                      AND entry_status = 'OFFERED'
+                      AND offer_status = 'OFFERED'
+                      AND offered_slot_id = ?
+                """, (
+                    appointment.appointment_id,
+                    waitlist_entry_id,
+                    patient.patient_id,
+                    appointment.slot.slot_id,
+                ))
+
+                if result.rowcount != 1:
+                    raise ValueError(
+                        "The waiting-list offer is no longer active."
+                    )
 
         appointment.patient = patient
         appointment.slot.is_booked = True
@@ -661,3 +689,365 @@ class ReferralRepository:
         """).fetchall()
 
         return [self._from_row(row) for row in rows]
+
+
+class WaitlistRepository:
+    _ENTRY_SELECT = """
+        SELECT w.*,
+               p.full_name AS patient_full_name,
+               p.telephone AS patient_telephone,
+               p.ramq_no AS patient_ramq_no,
+               p.has_referral AS patient_has_referral,
+               rp.professional_id AS joined_requested_professional_id,
+               rp.first_name AS requested_professional_first_name,
+               rp.last_name AS requested_professional_last_name,
+               rp.title AS requested_professional_title,
+               rp.specialty AS requested_professional_specialty
+        FROM waitlist_entries w
+        JOIN patients p
+            ON p.patient_id = w.patient_id
+        LEFT JOIN professionals rp
+            ON rp.professional_id = w.requested_professional_id
+    """
+
+    def __init__(self, database: Database):
+        self.connection = database.connection
+
+    @staticmethod
+    def _from_row(row) -> WaitlistEntry:
+        requested_professional = None
+        if row["joined_requested_professional_id"] is not None:
+            requested_professional = HealthcareProfessional(
+                first_name=row["requested_professional_first_name"],
+                last_name=row["requested_professional_last_name"],
+                title=row["requested_professional_title"],
+                specialty=row["requested_professional_specialty"],
+                professional_id=row["joined_requested_professional_id"],
+            )
+
+        patient = Patient(
+            full_name=row["patient_full_name"],
+            telephone=row["patient_telephone"],
+            ramq_no=row["patient_ramq_no"],
+            has_referral=bool(row["patient_has_referral"]),
+            patient_id=row["patient_id"],
+        )
+
+        return WaitlistEntry(
+            patient=patient,
+            preferred_start_date=date.fromisoformat(
+                row["preferred_start_date"]
+            ),
+            preferred_end_date=date.fromisoformat(
+                row["preferred_end_date"]
+            ),
+            priority=row["priority"],
+            requested_professional=requested_professional,
+            requested_specialty=row["requested_specialty"],
+            entry_status=row["entry_status"],
+            offer_status=row["offer_status"],
+            entry_id=row["entry_id"],
+            created_at=datetime.fromisoformat(row["created_at"]),
+            offered_slot_id=row["offered_slot_id"],
+            offered_at=(
+                datetime.fromisoformat(row["offered_at"])
+                if row["offered_at"] is not None else None
+            ),
+            appointment_id=row["appointment_id"],
+        )
+
+    @staticmethod
+    def _matches_slot(entry: WaitlistEntry, slot: AvailabilitySlot) -> bool:
+        if (
+            entry.entry_status != "WAITING"
+            or not (
+                entry.preferred_start_date
+                <= slot.slot_date
+                <= entry.preferred_end_date
+            )
+        ):
+            return False
+
+        professional_matches = (
+            entry.requested_professional is not None
+            and entry.requested_professional.professional_id
+                == slot.professional.professional_id
+        )
+        specialty_matches = (
+            entry.requested_specialty is not None
+            and entry.requested_specialty.casefold()
+                == slot.professional.specialty.casefold()
+        )
+        return professional_matches or specialty_matches
+
+    def save(self, entry: WaitlistEntry) -> WaitlistEntry:
+        with self.connection:
+            self.connection.execute("BEGIN IMMEDIATE")
+
+            if (
+                entry.entry_status != "WAITING"
+                or entry.offer_status != "NOT_OFFERED"
+            ):
+                raise ValueError(
+                    "New waiting-list entries must start in WAITING status."
+                )
+
+            patient = self.connection.execute("""
+                SELECT patient_id
+                FROM patients
+                WHERE patient_id = ?
+            """, (entry.patient.patient_id,)).fetchone()
+
+            if patient is None:
+                raise ValueError(
+                    "Patient must be saved before joining the waiting list."
+                )
+
+            if entry.requested_professional is not None:
+                professional = self.connection.execute("""
+                    SELECT professional_id
+                    FROM professionals
+                    WHERE professional_id = ?
+                """, (
+                    entry.requested_professional.professional_id,
+                )).fetchone()
+                if professional is None:
+                    raise ValueError(
+                        "Requested professional must exist in the clinic catalog."
+                    )
+
+            duplicate = self.connection.execute("""
+                SELECT entry_id
+                FROM waitlist_entries
+                WHERE patient_id = ?
+                  AND COALESCE(requested_professional_id, '') = ?
+                  AND COALESCE(LOWER(requested_specialty), '') = ?
+                  AND preferred_start_date <= ?
+                  AND preferred_end_date >= ?
+                  AND entry_status IN ('WAITING', 'OFFERED')
+            """, (
+                entry.patient.patient_id,
+                (
+                    entry.requested_professional.professional_id
+                    if entry.requested_professional is not None else ""
+                ),
+                (
+                    entry.requested_specialty.casefold()
+                    if entry.requested_specialty is not None else ""
+                ),
+                entry.preferred_end_date.isoformat(),
+                entry.preferred_start_date.isoformat(),
+            )).fetchone()
+
+            if duplicate is not None:
+                raise ValueError(
+                    "This patient already has an active matching entry."
+                )
+
+            self.connection.execute("""
+                INSERT INTO waitlist_entries (
+                    entry_id,
+                    patient_id,
+                    requested_professional_id,
+                    requested_specialty,
+                    preferred_start_date,
+                    preferred_end_date,
+                    priority,
+                    entry_status,
+                    offer_status,
+                    created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                entry.entry_id,
+                entry.patient.patient_id,
+                (
+                    entry.requested_professional.professional_id
+                    if entry.requested_professional is not None else None
+                ),
+                entry.requested_specialty,
+                entry.preferred_start_date.isoformat(),
+                entry.preferred_end_date.isoformat(),
+                entry.priority,
+                entry.entry_status,
+                entry.offer_status,
+                entry.created_at.isoformat(),
+            ))
+
+        return entry
+
+    def get_by_id(self, entry_id: str) -> WaitlistEntry | None:
+        row = self.connection.execute(
+            self._ENTRY_SELECT + " WHERE w.entry_id = ?",
+            (entry_id,),
+        ).fetchone()
+        return self._from_row(row) if row is not None else None
+
+    def list_active(self) -> list[WaitlistEntry]:
+        rows = self.connection.execute(
+            self._ENTRY_SELECT + """
+            WHERE w.entry_status IN ('WAITING', 'OFFERED')
+            ORDER BY
+                CASE w.priority
+                    WHEN 'High' THEN 0
+                    WHEN 'Medium' THEN 1
+                    ELSE 2
+                END,
+                w.created_at,
+                w.entry_id
+            """
+        ).fetchall()
+        return [self._from_row(row) for row in rows]
+
+    def get_eligible_for_slot(
+        self,
+        slot: AvailabilitySlot,
+    ) -> list[WaitlistEntry]:
+        row = self.connection.execute("""
+            SELECT s.professional_id,
+                   s.slot_date,
+                   s.start_time,
+                   s.end_time,
+                   s.is_booked
+            FROM availability_slots s
+            WHERE s.slot_id = ?
+        """, (slot.slot_id,)).fetchone()
+
+        if row is None:
+            raise ValueError("Availability slot not found.")
+
+        if (
+            row["professional_id"] != slot.professional.professional_id
+            or row["slot_date"] != slot.slot_date.isoformat()
+            or row["start_time"] != slot.start_time.isoformat()
+            or row["end_time"] != slot.end_time.isoformat()
+        ):
+            raise ValueError("Selected slot does not match stored availability.")
+
+        if row["is_booked"]:
+            raise ValueError("Selected slot is already booked.")
+
+        pending_offer = self.connection.execute("""
+            SELECT entry_id
+            FROM waitlist_entries
+            WHERE offered_slot_id = ?
+              AND entry_status = 'OFFERED'
+              AND offer_status = 'OFFERED'
+        """, (slot.slot_id,)).fetchone()
+        if pending_offer is not None:
+            return []
+
+        return [
+            entry
+            for entry in self.list_active()
+            if self._matches_slot(entry, slot)
+        ]
+
+    def update_priority(self, entry_id: str, priority: str):
+        priority = WaitlistEntry.normalize_priority(priority)
+
+        with self.connection:
+            result = self.connection.execute("""
+                UPDATE waitlist_entries
+                SET priority = ?
+                WHERE entry_id = ?
+                  AND entry_status IN ('WAITING', 'OFFERED')
+            """, (priority, entry_id))
+
+            if result.rowcount != 1:
+                raise ValueError(
+                    "Active waiting-list entry not found."
+                )
+
+    def record_offer(
+        self,
+        entry_id: str,
+        slot: AvailabilitySlot,
+    ) -> WaitlistEntry:
+        eligible_ids = {
+            entry.entry_id
+            for entry in self.get_eligible_for_slot(slot)
+        }
+        if entry_id not in eligible_ids:
+            raise ValueError(
+                "Waiting-list entry is not eligible for this slot."
+            )
+
+        offered_at = datetime.now(timezone.utc)
+        with self.connection:
+            self.connection.execute("BEGIN IMMEDIATE")
+
+            slot_row = self.connection.execute("""
+                SELECT is_booked
+                FROM availability_slots
+                WHERE slot_id = ?
+            """, (slot.slot_id,)).fetchone()
+            if slot_row is None or slot_row["is_booked"]:
+                raise ValueError(
+                    "Selected slot is no longer available."
+                )
+
+            pending_offer = self.connection.execute("""
+                SELECT entry_id
+                FROM waitlist_entries
+                WHERE offered_slot_id = ?
+                  AND entry_status = 'OFFERED'
+                  AND offer_status = 'OFFERED'
+            """, (slot.slot_id,)).fetchone()
+            if pending_offer is not None:
+                raise ValueError(
+                    "This slot already has a pending appointment offer."
+                )
+
+            result = self.connection.execute("""
+                UPDATE waitlist_entries
+                SET entry_status = 'OFFERED',
+                    offer_status = 'OFFERED',
+                    offered_slot_id = ?,
+                    offered_at = ?
+                WHERE entry_id = ?
+                  AND entry_status = 'WAITING'
+            """, (
+                slot.slot_id,
+                offered_at.isoformat(),
+                entry_id,
+            ))
+
+            if result.rowcount != 1:
+                raise ValueError(
+                    "Waiting-list entry is no longer active."
+                )
+
+        updated = self.get_by_id(entry_id)
+        if updated is None:
+            raise ValueError("Waiting-list entry could not be retrieved.")
+        return updated
+
+    def record_decline(self, entry_id: str):
+        with self.connection:
+            result = self.connection.execute("""
+                UPDATE waitlist_entries
+                SET entry_status = 'DECLINED',
+                    offer_status = 'DECLINED'
+                WHERE entry_id = ?
+                  AND entry_status = 'OFFERED'
+                  AND offer_status = 'OFFERED'
+            """, (entry_id,))
+
+            if result.rowcount != 1:
+                raise ValueError(
+                    "An active appointment offer was not found."
+                )
+
+    def remove(self, entry_id: str):
+        with self.connection:
+            result = self.connection.execute("""
+                DELETE FROM waitlist_entries
+                WHERE entry_id = ?
+                  AND entry_status IN ('WAITING', 'OFFERED')
+            """, (entry_id,))
+
+            if result.rowcount != 1:
+                raise ValueError(
+                    "Active waiting-list entry not found."
+                )
